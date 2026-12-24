@@ -1,0 +1,64 @@
+// Runs in the top frame of the Love app. Carries messages between the Cinema page
+// (which owns the signed-in connection) and the service worker. Does nothing off /cinema.
+(() => {
+  const TO_PAGE = ["status", "video", "controls", "resolved"];
+  const ACTIONS = ["play", "pause", "seek", "switch_language"];
+  const CATEGORIES = ["servers", "languages", "episodes", "quality"];
+  const text = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max;
+
+  const post = (message) =>
+    window.postMessage({ ...message, love: 2, from: "extension" }, location.origin);
+
+  // Only known message types with well-formed fields get through.
+  function clean(d) {
+    switch (d.type) {
+      case "hello":
+        return { type: "hello", connected: d.connected === true };
+      case "bye":
+      case "countdown":
+      case "source":
+        return { type: d.type };
+      case "video":
+        if (!ACTIONS.includes(d.action) || !Number.isFinite(d.time ?? 0)) return null;
+        if (d.action === "switch_language" && !text(d.language, 20)) return null;
+        return { type: "video", action: d.action, time: d.time ?? 0, language: d.language };
+      case "server":
+        return text(d.server, 40) ? { type: "server", server: d.server } : null;
+      case "resolve":
+        return text(d.movieId, 100) && text(d.title, 300)
+          ? { type: "resolve", movieId: d.movieId, title: d.title, mediaType: d.mediaType === "movie" ? "movie" : "tv" }
+          : null;
+      case "click":
+        return CATEGORIES.includes(d.category) && Number.isInteger(d.index) && Number.isInteger(d.frame)
+          ? { type: "click", category: d.category, index: d.index, frame: d.frame }
+          : null;
+      case "aspect":
+        return ["contain", "cover", "fill"].includes(d.mode) ? { type: "aspect", mode: d.mode } : null;
+      case "rescan":
+        return { type: "rescan" };
+      default:
+        return null;
+    }
+  }
+
+  window.addEventListener("message", (event) => {
+    const d = event.data;
+    if (event.source !== window || event.origin !== location.origin) return;
+    if (!d || d.love !== 2 || d.from !== "page" || !TRUSTED_ORIGINS.includes(event.origin)) return;
+    // "bye" is sent as the page leaves, when the address may already have changed.
+    if (d.type !== "bye" && !isCinemaUrl(location.href)) return;
+    const message = clean(d);
+    if (!message) return;
+    try {
+      chrome.runtime.sendMessage(message, (reply) => {
+        if (!chrome.runtime.lastError && reply) post(reply);
+      });
+    } catch {
+      // The extension was reloaded; the page notices the silence.
+    }
+  });
+
+  chrome.runtime.onMessage.addListener((message) => {
+    if (TO_PAGE.includes(message.type) && isCinemaUrl(location.href)) post(message);
+  });
+})();

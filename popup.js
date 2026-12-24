@@ -1,120 +1,39 @@
 // popup.js
 
-document.addEventListener("DOMContentLoaded", () => {
-  const extensionEnabledToggle = document.getElementById("extensionEnabledToggle");
-  const urlSyncToggle = document.getElementById("urlSyncToggle");
-  const videoSyncToggle = document.getElementById("videoSyncToggle");
-  const toggleConfigBtn = document.getElementById("toggleConfigBtn");
-  const manualConfigForm = document.getElementById("manualConfigForm");
-
-  const serverUrlInput = document.getElementById("serverUrlInput");
-  const relIdInput = document.getElementById("relIdInput");
-  const tokenInput = document.getElementById("tokenInput");
-  const saveConfigBtn = document.getElementById("saveConfigBtn");
-  const toastMessage = document.getElementById("toastMessage");
-
+document.addEventListener("DOMContentLoaded", async () => {
+  const toggles = {
+    extensionEnabled: document.getElementById("extensionEnabledToggle"),
+    videoSyncEnabled: document.getElementById("videoSyncToggle"),
+  };
   const statusDot = document.getElementById("statusDot");
   const statusText = document.getElementById("statusText");
+  const statusHint = document.getElementById("statusHint");
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
-  let isConfigExpanded = false;
+  function show(state) {
+    if (!state) return;
+    for (const [key, input] of Object.entries(toggles)) input.checked = state[key] !== false;
 
-  // 1. Fetch current connection status & config from service worker
-  function updateStatus() {
-    chrome.runtime.sendMessage({ type: "GET_CONNECTION_STATUS" }, (response) => {
-      if (chrome.runtime.lastError || !response) {
-        statusDot.className = "dot disconnected";
-        statusText.textContent = "Offline";
-        return;
-      }
+    let [dot, label, hint] = ["dot disconnected", "Not connected", "Reload the Cinema page, and check you are signed in."];
+    if (state.extensionEnabled === false) [dot, label, hint] = ["dot", "Off", ""];
+    else if (!state.cinema) [dot, label, hint] = ["dot", "Not on Cinema", "Open the Cinema page in the Love app."];
+    else if (!state.inControl) [dot, label, hint] = ["dot", "Another tab", "A different Cinema tab is syncing."];
+    else if (state.connected) [dot, label, hint] = ["dot connected", "Connected", ""];
+    statusDot.className = dot;
+    statusText.textContent = label;
+    statusHint.textContent = hint;
+  }
 
-      // Update badge status
-      if (response.config.extensionEnabled === false) {
-        statusDot.className = "dot";
-        statusText.textContent = "Disabled";
-      } else if (response.connected) {
-        statusDot.className = "dot connected";
-        statusText.textContent = "Synced";
-      } else {
-        statusDot.className = "dot disconnected";
-        statusText.textContent = "Disconnected";
-      }
-
-      // Sync checkboxes
-      extensionEnabledToggle.checked = response.config.extensionEnabled !== false;
-      urlSyncToggle.checked = response.config.urlSyncEnabled;
-      videoSyncToggle.checked = response.config.videoSyncEnabled;
-
-      // Populate config inputs
-      serverUrlInput.value = response.config.serverUrl || "http://localhost:5000";
-      relIdInput.value = response.config.relationshipId || "";
-      tokenInput.value = response.config.token || "";
+  function ask(message) {
+    chrome.runtime.sendMessage({ ...message, tabId: tab?.id }, (state) => {
+      if (!chrome.runtime.lastError) show(state);
     });
   }
 
-  updateStatus();
-  // Poll connection status every 2 seconds while popup is open
-  const statusPoller = setInterval(updateStatus, 2000);
+  for (const [key, input] of Object.entries(toggles)) {
+    input.addEventListener("change", () => ask({ type: "set", key, value: input.checked }));
+  }
 
-  // 2. Slider Toggle Handlers
-  extensionEnabledToggle.addEventListener("change", () => {
-    chrome.runtime.sendMessage({
-      type: "UPDATE_CONFIG",
-      config: { extensionEnabled: extensionEnabledToggle.checked },
-    }, () => {
-      updateStatus();
-    });
-  });
-
-  urlSyncToggle.addEventListener("change", () => {
-    chrome.runtime.sendMessage({
-      type: "UPDATE_CONFIG",
-      config: { urlSyncEnabled: urlSyncToggle.checked },
-    });
-  });
-
-  videoSyncToggle.addEventListener("change", () => {
-    chrome.runtime.sendMessage({
-      type: "UPDATE_CONFIG",
-      config: { videoSyncEnabled: videoSyncToggle.checked },
-    });
-  });
-
-  // 3. Manual Config toggle expand button
-  toggleConfigBtn.addEventListener("click", () => {
-    isConfigExpanded = !isConfigExpanded;
-    if (isConfigExpanded) {
-      manualConfigForm.classList.remove("hidden");
-      toggleConfigBtn.textContent = "🔧 Hide Manual Config";
-    } else {
-      manualConfigForm.classList.add("hidden");
-      toggleConfigBtn.textContent = "🔧 Show Manual Config";
-    }
-  });
-
-  // 4. Save Button handler
-  saveConfigBtn.addEventListener("click", () => {
-    const serverUrl = serverUrlInput.value.trim() || "http://localhost:5000";
-    const relationshipId = relIdInput.value.trim();
-    const token = tokenInput.value.trim();
-
-    chrome.runtime.sendMessage(
-      {
-        type: "UPDATE_CONFIG",
-        config: { serverUrl, relationshipId, token },
-      },
-      () => {
-        // Show saved success toast
-        toastMessage.classList.remove("hidden");
-        setTimeout(() => {
-          toastMessage.classList.add("hidden");
-        }, 2000);
-        updateStatus();
-      }
-    );
-  });
-
-  // Clean up poller when popup is closed
-  window.addEventListener("unload", () => {
-    clearInterval(statusPoller);
-  });
+  ask({ type: "get" });
+  setInterval(() => ask({ type: "get" }), 2000);
 });

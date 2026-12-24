@@ -264,17 +264,6 @@
     <div class="card">
       <div class="setting-item">
         <div>
-          <span class="setting-label">Sync Tab URL</span>
-          <div class="setting-desc">Auto-follow partner's streaming URL</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="urlSyncToggle" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="setting-item" style="margin-top: 14px;">
-        <div>
           <span class="setting-label">Sync Video Player</span>
           <div class="setting-desc">Sync play, pause, seek events</div>
         </div>
@@ -285,24 +274,7 @@
       </div>
     </div>
 
-    <button id="toggleConfigBtn" class="expand-btn">🔧 Show Manual Config</button>
-
-    <div id="manualConfigForm" class="card hidden">
-      <div class="form-group">
-        <label>Server URL</label>
-        <input type="text" id="serverUrlInput" placeholder="http://localhost:5000" />
-      </div>
-      <div class="form-group">
-        <label>Relationship ID</label>
-        <input type="text" id="relIdInput" />
-      </div>
-      <div class="form-group">
-        <label>Auth Token</label>
-        <input type="text" id="tokenInput" />
-      </div>
-      <button id="saveConfigBtn" class="save-btn">Save Configuration</button>
-      <div id="toastMessage" class="toast-msg hidden">Credentials Saved!</div>
-    </div>
+    <p id="statusHint" class="setting-desc" role="status"></p>
 
     <script src="popup.js"></script>
   </body>
