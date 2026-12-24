@@ -574,7 +574,8 @@ function clickControl(category, index) {
   const item = lastDetectedControls[category]?.[index];
   if (!item) return;
   // Said before the click: the player it replaces must not start where the old episode was.
-  if (videoSync && category === "episodes") send({ type: "video", action: "switch_episode", episode: item.label, active: item.active, time: 0 });
+  // The one already playing is no change.
+  if (videoSync && category === "episodes" && !item.active) send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
   item.el.click();
 
   const language = audioOf(item.label.toUpperCase());
@@ -788,8 +789,9 @@ document.addEventListener("click", (e) => {
   if (!e.isTrusted || !enabled || !videoSync) return;
   const hit = ({ el }) => el.contains(e.target);
   const item = findEpisodes().find(hit);
-  if (item) send({ type: "video", action: "switch_episode", episode: item.label, active: item.active, time: 0 });
-  else {
+  if (item) {
+    if (!item.active) send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
+  } else {
     const audio = findSubDub().find(hit);
     if (audio) send({ type: "video", action: "switch_language", language: audioOf(audio.label), time: 0 });
     else if (findServers().some(hit) || findQuality().some(hit)) send({ type: "switching" });

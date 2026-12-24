@@ -250,11 +250,11 @@ function invalidateLoad(active = false) {
   state.following = false;
 }
 
-function remember({ action, time, length, episode, active }) {
+function remember({ action, time, length, episode }) {
   if (action === "switch_episode") {
     state.resume = null; // a new showing, chosen by name: nothing to judge the next load against
     state.restore = null;
-    invalidateLoad(active ?? sameEpisode(episode, state.activeEpisode));
+    invalidateLoad(sameEpisode(episode, state.activeEpisode));
     state.activeEpisode = null;
     state.chosen = NUMBERED.test(episode) ? episode : null;
     return save();
@@ -441,7 +441,8 @@ async function fromPlayer(message, tabId, frameId) {
     if (outgoing && Date.now() < state.outgoing?.until) return { wait: true };
     // Replaced, or the click changed nothing in all that time: the wish is not kept for ever.
     if (state.restore?.switching) state.restore = null;
-    if (state.restore && !state.restore.seen && Date.now() >= state.restore.expires) {
+    // No list, or one that never shows it (a long one in pages): better together than waiting for ever.
+    if (state.restore && Date.now() >= state.restore.expires) {
       state.restore = null;
     }
     if (state.last && state.last.load !== message.load) {
@@ -487,8 +488,14 @@ async function fromPlayer(message, tabId, frameId) {
         return toTop(tabId, { type: "video", action: "play", time: message.time, retainOnly: true });
       }
     }
-    remember(message);
     const { action, time, language, episode, length } = message;
+    if (action === "switch_episode" && state.restore && sameEpisode(episode, state.restore.label)) {
+      // Found by hand, on another page of the list: that is where the couple already is.
+      state.restore.switching = true;
+      invalidateLoad();
+      return save();
+    }
+    remember(message);
     toTop(tabId, { type: "video", action, time, language, episode, length });
   } else if (message.type === "controls") {
     await chooseFrames();
@@ -498,7 +505,6 @@ async function fromPlayer(message, tabId, frameId) {
       const item = episodes.find((e) => sameEpisode(e.label, state.restore.label));
       if (item) {
         if (!item.active) {
-          state.restore.seen = true;
           state.restore.switching = true;
           state.chosen = item.label;
           invalidateLoad();
@@ -507,9 +513,6 @@ async function fromPlayer(message, tabId, frameId) {
           state.restore = null;
           if (state.last) toFrames(tabId, { type: "player:invalidate", load: state.last.load });
         }
-        save();
-      } else if (!state.restore.seen && episodes.length) {
-        state.restore.seen = true;
         save();
       }
     }
