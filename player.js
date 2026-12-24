@@ -57,7 +57,7 @@ function findMainPlayer() {
     ...[...document.querySelectorAll("video")].filter(couldBeFilm),
     ...[...document.querySelectorAll("iframe")].filter((el) => el.src && !isNonPlayerIframe(el.src)),
   ]
-    .filter((el) => sizeOf(el) >= 10000)
+    .filter((el) => sizeOf(el) >= 10000 && el.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
     .sort((a, b) => sizeOf(b) - sizeOf(a));
   const [best, ...rivals] = players;
   if (!best) return null;
@@ -124,14 +124,14 @@ function findEpisodes() {
   
   for (const el of links) {
     const text = el.textContent.trim();
-    if (/^(ep\.?\s*)?(\d{1,4})$/i.test(text)) {
+    if (/^(ep(?:isode)?\.?\s*)?(\d{1,4})$/i.test(text)) {
       const container = el.closest("[class*='episode'], [class*='Episode'], [id*='episode'], .episodes");
       if (container) {
         if (results.some(r => r.el === el)) continue;
         const isActive = el.classList.contains("active") ||
                          el.getAttribute("aria-current") === "true" ||
                          el.classList.contains("selected");
-        results.push({ el, label: `Ep ${text.replace(/\D/g, "")}`, active: isActive });
+        results.push({ el, label: `Ep ${Number(text.replace(/\D/g, ""))}`, active: isActive });
       }
     }
     
@@ -203,7 +203,7 @@ function cleanNativeControlsFromSection(section, originalStylesMap) {
   });
 }
 
-function hideSiblings(section, originalStylesMap) {
+function hideSiblings(section, hidden) {
   let current = section;
   while (current && current !== document.body) {
     const parent = current.parentElement;
@@ -212,13 +212,10 @@ function hideSiblings(section, originalStylesMap) {
         if (sibling !== current && 
             sibling.id !== "love-sync-countdown" &&
             sibling.id !== "love-sync-trailer-blocked") {
-          if (!originalStylesMap.has(sibling)) {
-            originalStylesMap.set(sibling, sibling.style.cssText);
-          }
-          sibling.style.setProperty("display", "none", "important");
-          sibling.style.setProperty("visibility", "hidden", "important");
-          sibling.style.setProperty("opacity", "0", "important");
-          sibling.style.setProperty("pointer-events", "none", "important");
+          // Leave provider changes to inline styles intact while the sibling is hidden.
+          hidden.add(sibling);
+          const rival = sibling.matches("video, iframe") || sibling.querySelector("video, iframe");
+          sibling.setAttribute("data-love-sync-hidden", rival ? "rival" : "");
         }
       });
     }
@@ -248,6 +245,7 @@ function maximizeElement(el, originalStylesMap) {
 const cinemaMode = {
   active: false,
   originalStyles: new Map(),
+  hidden: new Set(),
   playerEl: null,
   sectionEl: null,
 
@@ -274,7 +272,7 @@ const cinemaMode = {
     this.sectionEl = section;
     
     // 2. Hide all siblings up the tree
-    hideSiblings(section, this.originalStyles);
+    hideSiblings(section, this.hidden);
 
     // 3. Clean native website control bars nested inside or near section
     cleanNativeControlsFromSection(section, this.originalStyles);
@@ -313,6 +311,8 @@ const cinemaMode = {
 
   deactivate() {
     
+    this.hidden.forEach((el) => el.removeAttribute("data-love-sync-hidden"));
+    this.hidden.clear();
     // Restore original CSS styles
     this.originalStyles.forEach((original, el) => {
       if (el) el.style.cssText = original;
@@ -373,7 +373,7 @@ function visibleArea(video) {
 
 // "unloaded" is a player that has not fetched anything yet: it may be told to play, never listened to.
 function videoKind(video) {
-  if (visibleArea(video) < 10000) return null;
+  if (video.closest("[data-love-sync-hidden]") || visibleArea(video) < 10000) return null;
   if (video.duration >= MIN_FILM_SECONDS) return "film";
   return video.readyState === 0 ? "unloaded" : null;
 }
@@ -402,7 +402,8 @@ function report() {
 
 // A film that has just loaded starts from where the couple is, and says nothing until it has.
 const joined = new WeakSet();
-const joining = new WeakSet();
+const joining = new WeakMap();
+const heldUntil = new WeakMap();
 const settling = new WeakMap(); // the provider's own start-up moves are still being undone until then
 const blocked = new WeakSet(); // the browser would not start these for us
 const pressedAt = new WeakMap(); // when a person last started this video
@@ -413,15 +414,21 @@ const startsOver = new WeakMap(); // a new showing: the provider may still jump 
 const lengthOf = (video) => (Number.isFinite(video.duration) ? video.duration : undefined);
 
 function join(video) {
-  if (!enabled || !videoSync || joining.has(video)) return;
-  joining.add(video);
+  if (!enabled || !videoSync || joining.has(video) || Date.now() < heldUntil.get(video)) return;
   const about = { load: loadOf(video), duration: lengthOf(video), playing: !video.paused && !video.loop };
+  joining.set(video, about);
   send({ type: "join", area: Math.round(visibleArea(video)), ...about }, (reply) => {
+    if (joining.get(video) !== about) return;
     joining.delete(video);
+    if (loads.get(video) !== about.load) return;
     if (!enabled || !reply || reply.wait) return;
     joined.add(video);
+    if (reply.skip) return;
     if (reply.fresh) {
       startsOver.set(video, Date.now() + 8000);
+      if (!about.playing && !video.paused && !video.loop) {
+        send({ type: "video", action: "play", load: about.load, time: video.currentTime, auto: true });
+      }
       if (video.currentTime > 1.5) seekTo(video, 0);
       return;
     }
@@ -429,13 +436,13 @@ function join(video) {
     const pressed = video.paused ? undefined : pressedAt.get(video);
     if (!to) {
       // A new showing starts as it likes, and that is noted as where the couple is. A looping video is no film.
-      if (!video.paused && !video.loop) send({ type: "video", action: "play", time: video.currentTime });
+      if (!video.paused && !video.loop) send({ type: "video", action: "play", load: about.load, time: video.currentTime });
       return;
     }
     if (!settling.has(video)) settling.set(video, Date.now() + 8000);
     if (Math.abs(video.currentTime - to.time) > 1.5) seekTo(video, to.time);
     if (to.playing) playForPartner(video);
-    else if (Date.now() - pressed < 8000) send({ type: "video", action: "play", time: to.time });
+    else if (Date.now() - pressed < 8000) send({ type: "video", action: "play", load: about.load, time: to.time });
     else pauseForPartner(video);
   });
 }
@@ -466,7 +473,6 @@ function pauseForPartner(video) {
 function resume({ time, playing }) {
   const video = filmVideo()?.video;
   if (!video || !videoSync) return;
-  joined.add(video);
   if (Math.abs(video.currentTime - time) > 1.5) seekTo(video, time);
   if (playing) playForPartner(video);
   else pauseForPartner(video);
@@ -478,7 +484,6 @@ function applyPartnerEvent({ action, time, language, episode }) {
   if (action === "switch_episode") return findEpisodes().find((item) => item.label === episode)?.el.click();
   const video = filmVideo()?.video;
   if (!video) return;
-  joined.add(video); // what the partner does now is newer than anything stored
   settling.delete(video);
   const drift = Math.abs(video.currentTime - time);
   if (action === "seek") {
@@ -518,14 +523,19 @@ for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", 
     if (action === "seek" && auto && Date.now() < startsOver.get(video) && video.currentTime > 1.5) return seekTo(video, 0);
     // The pause at the very end is the film finishing, not a person.
     if (action === "pause" && video.ended) return;
-    send({ type: "video", action, time: video.currentTime, length: lengthOf(video), auto });
+    send({ type: "video", action, load: loadOf(video), time: video.currentTime, length: lengthOf(video), auto });
   }, true);
 }
 
-for (const event of ["loadedmetadata", "durationchange", "emptied"]) {
+for (const event of ["loadedmetadata", "durationchange", "emptied", "loadstart"]) {
   document.addEventListener(event, ({ target: video }) => {
     if (!enabled || video.tagName !== "VIDEO") return;
-    if (event === "emptied") {
+    if (event === "emptied" || event === "loadstart") {
+      heldUntil.delete(video);
+      joining.delete(video);
+      startsOver.delete(video);
+      pressedAt.delete(video);
+      blocked.delete(video);
       joined.delete(video);
       settling.delete(video);
       loads.delete(video);
@@ -726,6 +736,7 @@ function configure(config) {
   filmInTab = config?.film === true;
   if (!enabled) {
     if (cinemaMode.active) cinemaMode.deactivate();
+    chosenAmong = [];
     clearTrailerBlock();
     cancelCountdown();
   }
@@ -734,7 +745,16 @@ function configure(config) {
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "player:config") return configure(message);
   if (!enabled) return;
-  if (message.type === "player:video") applyPartnerEvent(message);
+  if (message.type === "player:invalidate") {
+    for (const video of document.querySelectorAll("video")) {
+      if (message.load !== undefined && loads.get(video) !== message.load) continue;
+      // Controls can be ready before this frame has reported its first load.
+      if (message.load === undefined && video.readyState) heldUntil.set(video, Date.now() + 8000);
+      joining.delete(video);
+      joined.delete(video);
+      settling.delete(video);
+    }
+  } else if (message.type === "player:video") applyPartnerEvent(message);
   else if (message.type === "player:toggle" || message.type === "player:pause") actForPerson(message.type);
   else if (message.type === "player:resume") resume(message);
   else if (message.type === "player:countdown") showCountdownOverlay();
@@ -750,7 +770,11 @@ document.addEventListener("click", (e) => {
   const hit = ({ el }) => el.contains(e.target);
   const item = findEpisodes().find(hit);
   if (item) send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
-  else if ([findServers(), findSubDub(), findQuality()].some((list) => list.some(hit))) send({ type: "switching" });
+  else {
+    const audio = findSubDub().find(hit);
+    if (audio) send({ type: "video", action: "switch_language", language: audioOf(audio.label), time: 0 });
+    else if (findServers().some(hit) || findQuality().some(hit)) send({ type: "switching" });
+  }
 }, true);
 
 // Space and tab switching on the Cinema page: act like the person, and let the events tell the partner.
@@ -768,20 +792,30 @@ document.addEventListener("keydown", (e) => {
   cinemaMode.toggle();
 });
 
+// Compare the layout left after maximizing, so our own changes never trigger another choice.
+function playerLayout(players) {
+  return players.flatMap((el) => {
+    const kind = el.tagName === "IFRAME" ? el.src : couldBeFilm(el) && el.duration >= MIN_FILM_SECONDS;
+    if (players.length === 1 && cinemaMode.active) return [el, kind];
+    const { width, height } = el.getBoundingClientRect();
+    return [el, kind, width, height, el.checkVisibility({ visibilityProperty: true, opacityProperty: true })];
+  });
+}
+
 send({ type: "player-ready" }, configure);
 
 setInterval(() => {
   if (!enabled) return;
   // Choose again when the players on the page change (a larger one may have appeared), with the page put back as
   // it was so sizes are the original ones. This all happens between two paints, so nothing flickers.
-  const players = [...document.querySelectorAll("video, iframe")].flatMap((el) =>
-    [el, el.tagName === "IFRAME" ? el.src : couldBeFilm(el) && el.duration >= MIN_FILM_SECONDS]);
-  const changed = players.length !== chosenAmong.length || players.some((v, i) => v !== chosenAmong[i]);
-  chosenAmong = players;
-  if (!leftCinemaMode && !trailerHidden.size && (changed || !cinemaMode.active || !cinemaMode.playerEl.isConnected)) {
+  const players = [...document.querySelectorAll("video, iframe")];
+  const layout = playerLayout(players);
+  const changed = layout.length !== chosenAmong.length || layout.some((v, i) => v !== chosenAmong[i]);
+  if (!leftCinemaMode && !trailerHidden.size && changed) {
     if (cinemaMode.active) cinemaMode.deactivate();
     const player = findMainPlayer();
     if (player) cinemaMode.activate(player);
+    chosenAmong = playerLayout(players);
   }
   checkForTrailers();
   report();

@@ -151,6 +151,9 @@ function forgetPlayer() {
   state.switched = 0;
   state.mirror = null;
   state.mirrorSet = false;
+  state.receivedFilm = false;
+  state.restore = null;
+  state.outgoing = null;
   resetControls();
 }
 
@@ -220,11 +223,20 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 chrome.tabs.onRemoved.addListener((tabId) => ready.then(() => removeTab(tabId)));
 
 // --- Where the couple is ---
+// A provider can pause the old video long after accepting the click.
+function invalidateLoad() {
+  if (state.last) state.outgoing = { load: state.last.load, until: Date.now() + 8000 };
+  toFrames(state.controller, { type: "player:invalidate", load: state.last?.load });
+  state.last = null;
+  state.declared = null;
+  state.behind = false;
+}
+
 function remember({ action, time, length }) {
   if (action === "switch_episode") {
     state.resume = null; // a new showing, chosen by name: nothing to judge the next load against
-    state.last = null;
-    state.behind = false;
+    state.restore = null;
+    invalidateLoad();
     return save();
   }
   if (action === "switch_language") state.switched = Date.now();
@@ -324,13 +336,21 @@ function fromPage(message, tabId) {
   if (message.type === "source") return forgetPlayer();
   if (message.type === "film") {
     if (message.server && !state.mirrorSet) state.mirror = message.server;
+    // Only restore on entry or reconnect. Live switches have their own event.
+    if (state.restore?.label !== message.episode) state.restore = null;
+    if (/^Ep [0-9]{1,4}$/.test(message.episode) && (!state.receivedFilm || message.reconcile) && settings.videoSyncEnabled !== false) {
+      state.restore = { label: message.episode };
+      if (state.last) toFrames(tabId, { type: "player:invalidate", load: state.last.load });
+      toFrames(tabId, { type: "player:rescan" });
+    }
+    state.receivedFilm = true;
     // What the server kept wins over anything here from before its last reset, or from while offline.
     if (state.resume && (message.reconcile || state.resume.at < message.reset)) state.resume = null;
     if (message.status && (!state.resume || message.at > state.resume.at)) {
       state.resume = { time: message.time, playing: message.status === "playing", at: message.at, duration: message.length };
     }
     save();
-    if (!message.reconcile || !state.resume || state.behind || settings.videoSyncEnabled === false) return;
+    if (!message.reconcile || state.restore || (state.outgoing && !state.last) || !state.resume || state.behind || settings.videoSyncEnabled === false) return;
     return chooseFrames().then(() => {
       if (state.playback !== null) toFrames(tabId, { type: "player:resume", ...resumeNow() }, { frameId: state.playback });
     });
@@ -338,9 +358,10 @@ function fromPage(message, tabId) {
   if (message.type === "click" && message.category !== "episodes") state.switched = Date.now();
   if (message.type === "server") {
     state.switched = Date.now();
-    state.mirror = null; // picked live, just now
-    state.mirrorSet = true;
+    state.mirror = message.server;
+    state.mirrorSet = false;
     save();
+    return toFrames(tabId, { type: "player:rescan" });
   }
   if (message.type === "click") return forward({ frameId: message.frame });
   if (message.type === "video" && settings.videoSyncEnabled === false) return;
@@ -349,7 +370,7 @@ function fromPage(message, tabId) {
     const playback = !message.action.startsWith("switch_");
     if (playback && outdated(message)) return;
     remember(message);
-    if (playback && state.behind) return;
+    if (playback && (state.behind || state.restore || (state.outgoing && !state.last))) return;
   }
   // Playback goes to the film's frame alone; language, episode and server buttons may be anywhere.
   const playback = message.type === "video" && !message.action.startsWith("switch_");
@@ -369,6 +390,19 @@ async function fromPlayer(message, tabId, frameId) {
     state.media[frameId] = { kind: "film", area: message.area };
     await chooseFrames();
     if (frameId !== state.playback) return { wait: true };
+    if (state.outgoing?.load === message.load) {
+      if (state.last || Date.now() < state.outgoing.until) return { wait: true };
+      state.outgoing = null; // the click did not replace the film
+    }
+    if (state.restore) {
+      state.restore.until ??= Date.now() + 6000;
+      state.last = { load: message.load, duration: message.duration };
+      save();
+      if (Date.now() < state.restore.until) return { wait: true };
+      if (state.restore.different) return { skip: true };
+      state.restore = null;
+      save();
+    }
     if (!newShowing(message) || settings.videoSyncEnabled === false) return { resume: resumeNow() };
     const { duration: length, playing } = message;
     state.resume = { time: 0, playing, at: Date.now(), duration: length };
@@ -387,10 +421,11 @@ async function fromPlayer(message, tabId, frameId) {
     await chooseFrames();
   } else if (message.type === "video" && settings.videoSyncEnabled !== false) {
     if (!message.action.startsWith("switch_")) {
-      if (frameId !== state.playback || state.behind) return;
-      // The provider starting the new one by itself is not news: the partner's may not have moved on yet.
+      if (frameId !== state.playback || !state.last || state.behind || state.restore || message.load !== state.last.load) return;
+      // Retain startup playback without commanding a partner still on the old episode.
       if (message.auto && message.action === "play" && message.time < 15 && Date.now() - state.declared?.at < 15000) {
-        return remember(message);
+        remember(message);
+        return toTop(tabId, { type: "video", action: "play", time: message.time, retainOnly: true });
       }
     }
     remember(message);
@@ -398,6 +433,23 @@ async function fromPlayer(message, tabId, frameId) {
     toTop(tabId, { type: "video", action, time, language, episode, length });
   } else if (message.type === "controls") {
     await chooseFrames();
+    if (state.restore) {
+      const episodes = message.controls.episodes;
+      const item = episodes.find((e) => e.label === state.restore.label);
+      if (item) {
+        state.restore = null;
+        if (!item.active) {
+          invalidateLoad();
+          toFrames(tabId, { type: "player:video", action: "switch_episode", episode: item.label }, { frameId });
+        } else if (state.last) {
+          toFrames(tabId, { type: "player:invalidate", load: state.last.load });
+        }
+        save();
+      } else if (!state.restore.different && episodes.some((e) => e.active)) {
+        state.restore.different = true;
+        save();
+      }
+    }
     const saved = state.mirror?.toLowerCase().replace(/[^a-z0-9]/g, "");
     const server = saved && message.controls.servers.find((s) => s.label.toLowerCase().replace(/[^a-z0-9]/g, "").includes(saved));
     if (server) {

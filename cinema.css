@@ -11,3 +11,13 @@ html[data-love-sync-cinema="active"] [data-love-sync-player] {
   outline: none !important;
   box-shadow: none !important;
 }
+
+html[data-love-sync-cinema="active"] [data-love-sync-hidden=""] {
+  display: none !important;
+}
+
+/* Keep competing players measurable while the provider changes their layout. */
+html[data-love-sync-cinema="active"] [data-love-sync-hidden="rival"] {
+  clip-path: inset(100%) !important;
+  pointer-events: none !important;
+}

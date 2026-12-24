@@ -34,6 +34,7 @@
           type: "film",
           reset: Number.isFinite(d.reset) ? d.reset : 0,
           reconcile: d.reconcile === true,
+          episode: typeof d.episode === "string" && /^Ep [0-9]{1,4}$/.test(d.episode) ? d.episode : undefined,
           server: text(d.server, 40) ? d.server : undefined,
           length: Number.isFinite(d.length) ? d.length : undefined,
           ...(["playing", "paused"].includes(d.status) && Number.isFinite(d.time) && Number.isFinite(d.at)
