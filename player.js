@@ -131,7 +131,7 @@ function findEpisodes() {
         const isActive = el.classList.contains("active") ||
                          el.getAttribute("aria-current") === "true" ||
                          el.classList.contains("selected");
-        results.push({ el, label: `Ep ${Number(text.replace(/\D/g, ""))}`, active: isActive });
+        results.push({ el, label: `Ep ${text.replace(/\D/g, "")}`, active: isActive });
       }
     }
     
@@ -404,9 +404,10 @@ function report() {
 const joined = new WeakSet();
 const joining = new WeakMap();
 const heldUntil = new WeakMap();
+const pausedByPerson = new WeakSet();
 const settling = new WeakMap(); // the provider's own start-up moves are still being undone until then
 const blocked = new WeakSet(); // the browser would not start these for us
-const pressedAt = new WeakMap(); // when a person last started this video
+const pressedAt = new WeakMap(); // when a person last started this video; kept when a pre-roll gives way to the film
 
 const loads = new WeakMap(); // tells one loaded film from the next
 const loadOf = (video) => loads.get(video) || loads.set(video, Math.random()).get(video);
@@ -417,13 +418,16 @@ function join(video) {
   if (!enabled || !videoSync || joining.has(video) || Date.now() < heldUntil.get(video)) return;
   const about = { load: loadOf(video), duration: lengthOf(video), playing: !video.paused && !video.loop };
   joining.set(video, about);
-  send({ type: "join", area: Math.round(visibleArea(video)), ...about }, (reply) => {
+  send({ type: "join", area: Math.round(visibleArea(video)), held: heldUntil.has(video), ...about }, (reply) => {
     if (joining.get(video) !== about) return;
     joining.delete(video);
     if (loads.get(video) !== about.load) return;
     if (!enabled || !reply || reply.wait) return;
-    joined.add(video);
+    // Keep asking while the episode list is still loading.
     if (reply.skip) return;
+    heldUntil.delete(video);
+    if (!joined.has(video)) pausedByPerson.delete(video);
+    joined.add(video);
     if (reply.fresh) {
       startsOver.set(video, Date.now() + 8000);
       if (!about.playing && !video.paused && !video.loop) {
@@ -470,9 +474,10 @@ function pauseForPartner(video) {
 }
 
 // Back after a lost connection: go where the couple is, whatever was done here meanwhile.
-function resume({ time, playing }) {
+function resume({ time, playing, load }) {
   const video = filmVideo()?.video;
   if (!video || !videoSync) return;
+  if (load !== undefined && (loads.get(video) !== load || !joined.has(video) || pausedByPerson.has(video))) return;
   if (Math.abs(video.currentTime - time) > 1.5) seekTo(video, time);
   if (playing) playForPartner(video);
   else pauseForPartner(video);
@@ -481,7 +486,11 @@ function resume({ time, playing }) {
 function applyPartnerEvent({ action, time, language, episode }) {
   if (!videoSync) return;
   if (action === "switch_language") return switchLanguageOnPage(language);
-  if (action === "switch_episode") return findEpisodes().find((item) => item.label === episode)?.el.click();
+  if (action === "switch_episode") {
+    const number = Number(episode.slice(3));
+    return findEpisodes().find(({ label }) => label === episode ||
+      (label.startsWith("Ep ") && Number(label.slice(3)) === number))?.el.click();
+  }
   const video = filmVideo()?.video;
   if (!video) return;
   settling.delete(video);
@@ -520,6 +529,8 @@ for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", 
     // Not yet placed, or the provider moving itself just after loading: place it instead of telling the partner.
     if (!joined.has(video) || (Date.now() < settling.get(video) && !navigator.userActivation.isActive)) return join(video);
     const auto = !navigator.userActivation.isActive;
+    if (action === "pause" && !auto) pausedByPerson.add(video);
+    if (action === "play") pausedByPerson.delete(video);
     if (action === "seek" && auto && Date.now() < startsOver.get(video) && video.currentTime > 1.5) return seekTo(video, 0);
     // The pause at the very end is the film finishing, not a person.
     if (action === "pause" && video.ended) return;
@@ -534,7 +545,6 @@ for (const event of ["loadedmetadata", "durationchange", "emptied", "loadstart"]
       heldUntil.delete(video);
       joining.delete(video);
       startsOver.delete(video);
-      pressedAt.delete(video);
       blocked.delete(video);
       joined.delete(video);
       settling.delete(video);
@@ -560,7 +570,7 @@ function clickControl(category, index) {
   const item = lastDetectedControls[category]?.[index];
   if (!item) return;
   // Said before the click: the player it replaces must not start where the old episode was.
-  if (videoSync && category === "episodes") send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
+  if (videoSync && category === "episodes") send({ type: "video", action: "switch_episode", episode: item.label, active: item.active, time: 0 });
   item.el.click();
 
   const language = audioOf(item.label.toUpperCase());
@@ -745,11 +755,16 @@ function configure(config) {
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "player:config") return configure(message);
   if (!enabled) return;
-  if (message.type === "player:invalidate") {
+  if (message.type === "player:release") {
+    for (const video of document.querySelectorAll("video")) {
+      if (heldUntil.has(video)) heldUntil.set(video, 0);
+    }
+  } else if (message.type === "player:invalidate") {
     for (const video of document.querySelectorAll("video")) {
       if (message.load !== undefined && loads.get(video) !== message.load) continue;
       // Controls can be ready before this frame has reported its first load.
-      if (message.load === undefined && video.readyState) heldUntil.set(video, Date.now() + 8000);
+      if (message.until && video.readyState) heldUntil.set(video, message.until);
+      else heldUntil.delete(video);
       joining.delete(video);
       joined.delete(video);
       settling.delete(video);
@@ -769,7 +784,7 @@ document.addEventListener("click", (e) => {
   if (!e.isTrusted || !enabled || !videoSync) return;
   const hit = ({ el }) => el.contains(e.target);
   const item = findEpisodes().find(hit);
-  if (item) send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
+  if (item) send({ type: "video", action: "switch_episode", episode: item.label, active: item.active, time: 0 });
   else {
     const audio = findSubDub().find(hit);
     if (audio) send({ type: "video", action: "switch_language", language: audioOf(audio.label), time: 0 });
@@ -782,8 +797,10 @@ function actForPerson(type) {
   const video = filmVideo()?.video;
   if (!video) return;
   settling.delete(video);
-  if (!video.paused) video.pause();
-  else if (type === "player:toggle") video.play().catch(() => {});
+  if (!video.paused) {
+    pausedByPerson.add(video);
+    video.pause();
+  } else if (type === "player:toggle") video.play().catch(() => {});
 }
 
 document.addEventListener("keydown", (e) => {

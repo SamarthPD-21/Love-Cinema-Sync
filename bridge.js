@@ -29,6 +29,9 @@
           type: "video", action: d.action, time: d.time ?? 0, language: d.language, episode: d.episode,
           length: Number.isFinite(d.length) ? d.length : undefined,
         };
+      case "showing_started":
+        return Number.isFinite(d.time) && d.time >= 0 && d.time < 15 && Number.isFinite(d.at)
+          ? { type: d.type, time: d.time, at: d.at } : null;
       case "film":
         return {
           type: "film",
