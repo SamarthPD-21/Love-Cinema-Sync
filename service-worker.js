@@ -155,6 +155,8 @@ function forgetPlayer(tabId) {
   state.mirror = null;
   state.mirrorSet = false;
   state.receivedFilm = false;
+  state.forgotAt = Date.now();
+  state.chosen = null;
   state.restore = null;
   state.outgoing = null;
   state.activeEpisode = null;
@@ -232,6 +234,7 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 chrome.tabs.onRemoved.addListener((tabId) => ready.then(() => removeTab(tabId)));
 
 // --- Where the couple is ---
+const NUMBERED = /^Ep [0-9]{1,4}$/;
 const sameEpisode = (a, b) =>
   a === b || (a?.startsWith("Ep ") && b?.startsWith("Ep ") && Number(a.slice(3)) === Number(b.slice(3)));
 
@@ -253,6 +256,7 @@ function remember({ action, time, length, episode, active }) {
     state.restore = null;
     invalidateLoad(active ?? sameEpisode(episode, state.activeEpisode));
     state.activeEpisode = null;
+    state.chosen = NUMBERED.test(episode) ? episode : null;
     return save();
   }
   if (action === "switch_language") state.switched = Date.now();
@@ -286,6 +290,7 @@ function newShowing({ load, duration }) {
   if (moved) {
     state.declared = { at: Date.now(), from: known ? endingFrom(known) : Infinity };
     state.following = false;
+    state.chosen = null;
   }
   state.last = { load, duration };
   state.behind = false;
@@ -299,6 +304,7 @@ function partnerMovedOn({ length }) {
   if (state.declared && Date.now() - state.declared.at < 60000) return; // we both did, at about the same time
   // A correction can only start a load that joined after this announcement.
   state.following = { previous: state.last?.load };
+  state.chosen = null;
   state.behind = ending() || otherLength(state.last?.duration, length);
   if (!state.behind) state.resume = null;
   save();
@@ -360,9 +366,9 @@ function fromPage(message, tabId) {
   }
   if (message.type === "film") {
     if (message.server && !state.mirrorSet) state.mirror = message.server;
-    // Only restore on entry or reconnect. Live switches have their own event.
+    // Only restore on entry, or on a reconnect that finds another episode. Live switches have their own event.
     if (!sameEpisode(state.restore?.label, message.episode)) state.restore = null;
-    if (/^Ep [0-9]{1,4}$/.test(message.episode) && (!state.receivedFilm || message.reconcile) && settings.videoSyncEnabled !== false) {
+    if (NUMBERED.test(message.episode) && (!state.receivedFilm || (message.reconcile && !sameEpisode(state.chosen, message.episode))) && settings.videoSyncEnabled !== false) {
       state.restore ??= { label: message.episode, expires: Date.now() + 45000 };
       if (state.last) toFrames(tabId, { type: "player:invalidate", load: state.last.load });
       toFrames(tabId, { type: "player:rescan" });
@@ -402,6 +408,12 @@ function fromPage(message, tabId) {
     const playback = !message.action.startsWith("switch_");
     if (playback && outdated(message)) return;
     remember(message);
+    if (message.action === "switch_episode" && NUMBERED.test(message.episode)) {
+      // Clicked as soon as the list shows it: ours may still be loading.
+      state.restore = { label: message.episode, expires: Date.now() + 45000 };
+      save();
+      return toFrames(tabId, { type: "player:rescan" });
+    }
     if (playback && (state.behind || state.restore || (state.outgoing && !state.last))) return;
   }
   // Playback goes to the film's frame alone; language, episode and server buttons may be anywhere.
@@ -422,10 +434,13 @@ async function fromPlayer(message, tabId, frameId) {
     state.media[frameId] = { kind: "film", area: message.area };
     await chooseFrames();
     if (!inControl(tabId) || frameId !== state.playback) return { wait: true };
+    // Nothing may start before the page has said where the couple is.
+    if (!state.receivedFilm && Date.now() - state.forgotAt < 5000) return { wait: true };
     if (state.behind && state.last?.load === message.load) return { wait: true };
     const outgoing = message.held || state.outgoing?.load === message.load;
     if (outgoing && Date.now() < state.outgoing?.until) return { wait: true };
-    if (state.restore?.switching && !outgoing) state.restore = null;
+    // Replaced, or the click changed nothing in all that time: the wish is not kept for ever.
+    if (state.restore?.switching) state.restore = null;
     if (state.restore && !state.restore.seen && Date.now() >= state.restore.expires) {
       state.restore = null;
     }
@@ -485,6 +500,7 @@ async function fromPlayer(message, tabId, frameId) {
         if (!item.active) {
           state.restore.seen = true;
           state.restore.switching = true;
+          state.chosen = item.label;
           invalidateLoad();
           toFrames(tabId, { type: "player:video", action: "switch_episode", episode: item.label }, { frameId });
         } else {

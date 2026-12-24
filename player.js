@@ -118,6 +118,12 @@ function findSubDub() {
   return results;
 }
 
+// Some lists mark the chosen episode on the box around its link, when that box holds nothing else to press.
+const isChosen = (el) =>
+  [el, el.parentElement?.querySelectorAll("a, button, [role='button']").length === 1 && el.parentElement].some((box) =>
+    box && (["active", "selected", "current"].some((name) => box.classList.contains(name)) ||
+      box.getAttribute("aria-selected") === "true" || !["false", null].includes(box.getAttribute("aria-current"))));
+
 function findEpisodes() {
   const results = [];
   const links = document.querySelectorAll("a, button, [role='button']");
@@ -128,9 +134,7 @@ function findEpisodes() {
       const container = el.closest("[class*='episode'], [class*='Episode'], [id*='episode'], .episodes");
       if (container) {
         if (results.some(r => r.el === el)) continue;
-        const isActive = el.classList.contains("active") ||
-                         el.getAttribute("aria-current") === "true" ||
-                         el.classList.contains("selected");
+        const isActive = isChosen(el);
         results.push({ el, label: `Ep ${text.replace(/\D/g, "")}`, active: isActive });
       }
     }
