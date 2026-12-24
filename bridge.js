@@ -2,7 +2,7 @@
 // (which owns the signed-in connection) and the service worker. Does nothing off /cinema.
 (() => {
   const TO_PAGE = ["status", "video", "controls", "resolved"];
-  const ACTIONS = ["play", "pause", "seek", "switch_language"];
+  const ACTIONS = ["play", "pause", "seek", "switch_language", "switch_episode"];
   const CATEGORIES = ["servers", "languages", "episodes", "quality"];
   const text = (v, max) => typeof v === "string" && v.length > 0 && v.length <= max;
 
@@ -17,16 +17,28 @@
       case "bye":
       case "countdown":
       case "source":
+      case "toggle":
+      case "pause":
         return { type: d.type };
       case "video":
         // Playback needs a real time; a missing one would send the film back to the start.
-        if (!ACTIONS.includes(d.action) || (d.action !== "switch_language" && !Number.isFinite(d.time))) return null;
+        if (!ACTIONS.includes(d.action) || (!d.action.startsWith("switch_") && !Number.isFinite(d.time))) return null;
         if (d.action === "switch_language" && !text(d.language, 20)) return null;
-        return { type: "video", action: d.action, time: d.time ?? 0, language: d.language };
+        if (d.action === "switch_episode" && !text(d.episode, 20)) return null;
+        return {
+          type: "video", action: d.action, time: d.time ?? 0, language: d.language, episode: d.episode,
+          length: Number.isFinite(d.length) ? d.length : undefined,
+        };
       case "film":
-        return ["playing", "paused"].includes(d.status) && Number.isFinite(d.time) && Number.isFinite(d.at)
-          ? { type: "film", status: d.status, time: d.time, at: d.at }
-          : null;
+        return {
+          type: "film",
+          reset: Number.isFinite(d.reset) ? d.reset : 0,
+          reconcile: d.reconcile === true,
+          server: text(d.server, 40) ? d.server : undefined,
+          length: Number.isFinite(d.length) ? d.length : undefined,
+          ...(["playing", "paused"].includes(d.status) && Number.isFinite(d.time) && Number.isFinite(d.at)
+            && { status: d.status, time: d.time, at: d.at }),
+        };
       case "server":
         return text(d.server, 40) ? { type: "server", server: d.server } : null;
       case "resolve":

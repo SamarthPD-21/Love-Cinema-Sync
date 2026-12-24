@@ -13,6 +13,7 @@ let currentAspectMode = "cover";
 const MIN_FILM_SECONDS = 180;
 // Also true while the length is not yet known.
 const couldBeFilm = (video) => !(video.duration < MIN_FILM_SECONDS);
+let chosenAmong = []; // the videos and frames present at the last choice
 let filmInTab = false; // another frame, or this one, has been chosen as showing the film
 
 function send(message, callback) {
@@ -41,25 +42,27 @@ function isNonPlayerIframe(src) {
   return NON_PLAYER_PATTERNS.some(pattern => lowerSrc.includes(pattern));
 }
 
+const sizeOf = (el) => {
+  const r = el.getBoundingClientRect();
+  return r.width * r.height;
+};
+// Containers that hold a player together with its own controls.
+const ENGINE = ".video-js, .plyr, .jwplayer, .artplayer-app, .art-video-player, .html5-video-player";
+
+// What to enlarge. Players (videos and frames) are compared with each other, at the size the page gave them.
+// One must be at least twice the size of every other; a video known to be long also beats smaller frames.
+// Anything less certain enlarges nothing. Wrappers never compete, so one cannot vouch for a small video inside it.
 function findMainPlayer() {
-  const area = (el) => {
-    const r = el.getBoundingClientRect();
-    return r.width * r.height;
-  };
-  const videos = [...document.querySelectorAll("video")].filter((v) => couldBeFilm(v) && area(v) >= 10000);
-  const frames = [...document.querySelectorAll("iframe")].filter((el) => el.src && !isNonPlayerIframe(el.src));
-  const boxes = [...document.querySelectorAll(
-    ".artplayer-app, .plyr, .jwplayer, .video-js, .player-container, #player, .watching-player, #player-holder"
-  )].filter((box) => [...box.querySelectorAll("video")].every(couldBeFilm));
-  const bySize = (list) => list.filter((el) => area(el) >= 10000).sort((a, b) => area(b) - area(a));
-  const candidates = bySize([...videos, ...frames, ...boxes]);
-  const best = candidates[0];
+  const players = [
+    ...[...document.querySelectorAll("video")].filter(couldBeFilm),
+    ...[...document.querySelectorAll("iframe")].filter((el) => el.src && !isNonPlayerIframe(el.src)),
+  ]
+    .filter((el) => sizeOf(el) >= 10000)
+    .sort((a, b) => sizeOf(b) - sizeOf(a));
+  const [best, ...rivals] = players;
   if (!best) return null;
-  // The film itself, unless something clearly larger is competing with it.
-  const film = bySize(videos.filter((v) => v.duration >= MIN_FILM_SECONDS))[0];
-  if (film && (best.contains(film) || area(film) * 2 > area(best))) return film;
-  const rival = candidates.find((el) => !best.contains(el) && !el.contains(best));
-  return rival && area(rival) * 2 > area(best) ? null : best;
+  if (best.tagName === "VIDEO" && best.duration >= MIN_FILM_SECONDS && rivals.every((r) => r.tagName === "IFRAME")) return best;
+  return rivals.some((r) => sizeOf(r) * 2 > sizeOf(best)) ? null : best;
 }
 
 // --- SECTION 4: ControlsFinder Engine ---
@@ -133,10 +136,10 @@ function findEpisodes() {
     }
     
     const lowerText = text.toLowerCase();
-    if (lowerText.includes("next") && (lowerText.includes("ep") || lowerText.includes("episode"))) {
+    if (/\bnext\b/.test(lowerText) && /\bep(isode)?\b/.test(lowerText)) {
       results.push({ el, label: "Next ▸", active: false });
     }
-    if (lowerText.includes("prev") && (lowerText.includes("ep") || lowerText.includes("episode"))) {
+    if (/\bprev(ious)?\b/.test(lowerText) && /\bep(isode)?\b/.test(lowerText)) {
       results.push({ el, label: "◂ Prev", active: false });
     }
   }
@@ -167,50 +170,18 @@ function findQuality() {
 // --- SECTION 5: CinemaMode Engine ---
 function findPlayerSection(el) {
   if (!el) return el;
-  
-  // 1. Prioritize precise web video player engine containers (ArtPlayer, Plyr, JWPlayer, Video.js, etc.)
-  const playerEngineContainer = el.closest(
-    ".artplayer-app, .art-video-player, .plyr, .jwplayer, .video-js, .vjs-tech, .html5-video-player"
+  // A player library's container keeps its controls.
+  const engine = el.closest(ENGINE);
+  if (engine) return engine;
+  // Otherwise a player box, or the video's own parent (custom controls), but never one shared with another player.
+  const others = [...document.querySelectorAll("video, iframe")].filter((m) => m !== el && sizeOf(m) >= 10000);
+  const alone = (box) => box && box !== document.body && !others.some((m) => box.contains(m));
+  const box = el.closest(
+    "#player, .player-container, .watching-player, #player-holder, #iframe-embed, #video-player, [id*='player-box'], " +
+    "[class*='player-wrapper'], [class*='PlayerWrapper'], [class*='player_wrapper'], [class*='playerContainer']"
   );
-  if (playerEngineContainer) return playerEngineContainer;
-
-  // 2. Direct player box containers (excluding broad wrappers that include site footers/bars)
-  const playerBox = el.closest(
-    "#player, .player-container, .watching-player, #player-holder, #iframe-embed, #video-player, [id*='player-box']"
-  );
-  if (playerBox) return playerBox;
-
-  // 3. Fallback: If el is inside a generic player wrapper
-  const genericWrapper = el.closest(
-    "[class*='player-wrapper'], [class*='PlayerWrapper'], [class*='player_wrapper'], [class*='player-container'], [class*='playerContainer']"
-  );
-  if (genericWrapper) return genericWrapper;
-
-  // 4. Otherwise walk up until reaching a main layout boundary
-  let current = el;
-  if (current.tagName === "VIDEO" && current.parentElement) {
-    current = current.parentElement;
-  }
-
-  while (
-    current &&
-    current.parentElement &&
-    current.parentElement !== document.body &&
-    current.parentElement !== document.documentElement
-  ) {
-    const parent = current.parentElement;
-    if (
-      parent.tagName === "BODY" ||
-      parent.tagName === "HTML" ||
-      parent.classList.contains("cinema-room") ||
-      parent.id === "root" ||
-      parent.id === "__next"
-    ) {
-      break;
-    }
-    current = parent;
-  }
-  return current;
+  if (alone(box)) return box;
+  return el.tagName === "VIDEO" && alone(el.parentElement) ? el.parentElement : el;
 }
 
 function cleanNativeControlsFromSection(section, originalStylesMap) {
@@ -295,7 +266,6 @@ const cinemaMode = {
 
   activate(playerEl) {
     if (!playerEl) return;
-    console.log("Love Sync: Activating Cinema Mode for player:", playerEl);
     this.playerEl = playerEl;
     this.active = true;
 
@@ -337,13 +307,11 @@ const cinemaMode = {
     }
     document.documentElement.style.setProperty("overflow", "hidden", "important");
 
-    // 7. Post controls to parent and set global active state
-    postControlsToParent();
+    // 7. Set global active state
     document.documentElement.setAttribute("data-love-sync-cinema", "active");
   },
 
   deactivate() {
-    console.log("Love Sync: Deactivating Cinema Mode.");
     
     // Restore original CSS styles
     this.originalStyles.forEach((original, el) => {
@@ -439,13 +407,24 @@ const settling = new WeakMap(); // the provider's own start-up moves are still b
 const blocked = new WeakSet(); // the browser would not start these for us
 const pressedAt = new WeakMap(); // when a person last started this video
 
+const loads = new WeakMap(); // tells one loaded film from the next
+const loadOf = (video) => loads.get(video) || loads.set(video, Math.random()).get(video);
+const startsOver = new WeakMap(); // a new showing: the provider may still jump to a place it remembers
+const lengthOf = (video) => (Number.isFinite(video.duration) ? video.duration : undefined);
+
 function join(video) {
   if (!enabled || !videoSync || joining.has(video)) return;
   joining.add(video);
-  send({ type: "join", area: Math.round(visibleArea(video)) }, (reply) => {
+  const about = { load: loadOf(video), duration: lengthOf(video), playing: !video.paused && !video.loop };
+  send({ type: "join", area: Math.round(visibleArea(video)), ...about }, (reply) => {
     joining.delete(video);
     if (!enabled || !reply || reply.wait) return;
     joined.add(video);
+    if (reply.fresh) {
+      startsOver.set(video, Date.now() + 8000);
+      if (video.currentTime > 1.5) seekTo(video, 0);
+      return;
+    }
     const to = reply.resume;
     const pressed = video.paused ? undefined : pressedAt.get(video);
     if (!to) {
@@ -483,9 +462,20 @@ function pauseForPartner(video) {
   video.pause();
 }
 
-function applyPartnerEvent({ action, time, language }) {
+// Back after a lost connection: go where the couple is, whatever was done here meanwhile.
+function resume({ time, playing }) {
+  const video = filmVideo()?.video;
+  if (!video || !videoSync) return;
+  joined.add(video);
+  if (Math.abs(video.currentTime - time) > 1.5) seekTo(video, time);
+  if (playing) playForPartner(video);
+  else pauseForPartner(video);
+}
+
+function applyPartnerEvent({ action, time, language, episode }) {
   if (!videoSync) return;
   if (action === "switch_language") return switchLanguageOnPage(language);
+  if (action === "switch_episode") return findEpisodes().find((item) => item.label === episode)?.el.click();
   const video = filmVideo()?.video;
   if (!video) return;
   joined.add(video); // what the partner does now is newer than anything stored
@@ -524,7 +514,11 @@ for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", 
     if (action === "play" && blocked.delete(video)) joined.delete(video);
     // Not yet placed, or the provider moving itself just after loading: place it instead of telling the partner.
     if (!joined.has(video) || (Date.now() < settling.get(video) && !navigator.userActivation.isActive)) return join(video);
-    send({ type: "video", action, time: video.currentTime });
+    const auto = !navigator.userActivation.isActive;
+    if (action === "seek" && auto && Date.now() < startsOver.get(video) && video.currentTime > 1.5) return seekTo(video, 0);
+    // The pause at the very end is the film finishing, not a person.
+    if (action === "pause" && video.ended) return;
+    send({ type: "video", action, time: video.currentTime, length: lengthOf(video), auto });
   }, true);
 }
 
@@ -534,6 +528,7 @@ for (const event of ["loadedmetadata", "durationchange", "emptied"]) {
     if (event === "emptied") {
       joined.delete(video);
       settling.delete(video);
+      loads.delete(video);
     }
     report();
   }, true);
@@ -554,6 +549,8 @@ function switchLanguageOnPage(targetLang) {
 function clickControl(category, index) {
   const item = lastDetectedControls[category]?.[index];
   if (!item) return;
+  // Said before the click: the player it replaces must not start where the old episode was.
+  if (videoSync && category === "episodes") send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
   item.el.click();
 
   const language = audioOf(item.label.toUpperCase());
@@ -562,13 +559,7 @@ function clickControl(category, index) {
   }
 
   // Re-scan after the click takes effect
-  setTimeout(() => {
-    if (cinemaMode.active) {
-      const player = findMainPlayer();
-      if (player) maximizeElement(findPlayerSection(player), cinemaMode.originalStyles);
-    }
-    postControlsToParent();
-  }, 1500);
+  setTimeout(postControlsToParent, 1500);
 }
 
 function switchServer(server) {
@@ -671,6 +662,7 @@ function checkForTrailers() {
     (f) => !isNonPlayerIframe(f.src) && f.offsetWidth * f.offsetHeight >= 10000
   );
   if (frameMayBeFilm || !document.querySelector("video")) return clearTrailerBlock();
+  if (cinemaMode.active) cinemaMode.deactivate();
 
   document
     .querySelectorAll("video, #player, .player-container, #player-holder, .watching-player, #iframe-embed")
@@ -743,12 +735,32 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message.type === "player:config") return configure(message);
   if (!enabled) return;
   if (message.type === "player:video") applyPartnerEvent(message);
+  else if (message.type === "player:toggle" || message.type === "player:pause") actForPerson(message.type);
+  else if (message.type === "player:resume") resume(message);
   else if (message.type === "player:countdown") showCountdownOverlay();
   else if (message.type === "player:server") switchServer(message.server);
   else if (message.type === "player:click") clickControl(message.category, message.index);
   else if (message.type === "player:aspect") setAspect(message.mode);
   else if (message.type === "player:rescan") postControlsToParent();
 });
+
+// An episode picked on the provider's own list. Our own clicks are not "trusted", so they are not repeated.
+document.addEventListener("click", (e) => {
+  if (!e.isTrusted || !enabled || !videoSync) return;
+  const hit = ({ el }) => el.contains(e.target);
+  const item = findEpisodes().find(hit);
+  if (item) send({ type: "video", action: "switch_episode", episode: item.label, time: 0 });
+  else if ([findServers(), findSubDub(), findQuality()].some((list) => list.some(hit))) send({ type: "switching" });
+}, true);
+
+// Space and tab switching on the Cinema page: act like the person, and let the events tell the partner.
+function actForPerson(type) {
+  const video = filmVideo()?.video;
+  if (!video) return;
+  settling.delete(video);
+  if (!video.paused) video.pause();
+  else if (type === "player:toggle") video.play().catch(() => {});
+}
 
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || !enabled) return;
@@ -760,10 +772,14 @@ send({ type: "player-ready" }, configure);
 
 setInterval(() => {
   if (!enabled) return;
-  // An enlarged video that turns out to be an advertisement, or has gone, is let go and chosen again.
-  const shown = cinemaMode.playerEl;
-  if (cinemaMode.active && (!shown.isConnected || (shown.tagName === "VIDEO" && !couldBeFilm(shown)))) cinemaMode.deactivate();
-  if (!cinemaMode.active && !leftCinemaMode) {
+  // Choose again when the players on the page change (a larger one may have appeared), with the page put back as
+  // it was so sizes are the original ones. This all happens between two paints, so nothing flickers.
+  const players = [...document.querySelectorAll("video, iframe")].flatMap((el) =>
+    [el, el.tagName === "IFRAME" ? el.src : couldBeFilm(el) && el.duration >= MIN_FILM_SECONDS]);
+  const changed = players.length !== chosenAmong.length || players.some((v, i) => v !== chosenAmong[i]);
+  chosenAmong = players;
+  if (!leftCinemaMode && !trailerHidden.size && (changed || !cinemaMode.active || !cinemaMode.playerEl.isConnected)) {
+    if (cinemaMode.active) cinemaMode.deactivate();
     const player = findMainPlayer();
     if (player) cinemaMode.activate(player);
   }

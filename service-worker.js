@@ -8,7 +8,8 @@ const RULE_BASE = incognito ? 10 : 0; // session rule ids must not collide acros
 // tabs: Cinema tabs { [tabId]: { connected, seen } }; controller: the one tab that syncs.
 // media: what each frame of the controller tab could play; playback: the one frame that does sync.
 // resume: where the couple is in the film, for a player that has just loaded.
-let state = { tabs: {}, controller: null, controlsFrame: null, controlsCount: 0, media: {}, playback: null, resume: null };
+// mirror: the couple's saved server, still to be picked in a newly loaded provider.
+let state = { tabs: {}, controller: null, controlsFrame: null, controlsCount: 0, media: {}, playback: null, resume: null, last: null, behind: false, declared: null, switched: 0, mirror: null, mirrorSet: false };
 const settings = { extensionEnabled: true, videoSyncEnabled: true };
 
 const ready = Promise.all([
@@ -144,6 +145,12 @@ function forgetPlayer() {
   state.media = {};
   state.playback = null;
   state.resume = null;
+  state.last = null;
+  state.behind = false;
+  state.declared = null;
+  state.switched = 0;
+  state.mirror = null;
+  state.mirrorSet = false;
   resetControls();
 }
 
@@ -213,10 +220,17 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 chrome.tabs.onRemoved.addListener((tabId) => ready.then(() => removeTab(tabId)));
 
 // --- Where the couple is ---
-function remember({ action, time }) {
+function remember({ action, time, length }) {
+  if (action === "switch_episode") {
+    state.resume = null; // a new showing, chosen by name: nothing to judge the next load against
+    state.last = null;
+    state.behind = false;
+    return save();
+  }
+  if (action === "switch_language") state.switched = Date.now();
   if (action === "switch_language" || !Number.isFinite(time)) return;
   const playing = action === "seek" ? !!state.resume?.playing : action === "play";
-  state.resume = { time, playing, at: Date.now() };
+  state.resume = { time, playing, at: Date.now(), duration: length || state.resume?.duration };
   save();
 }
 
@@ -225,6 +239,44 @@ const resumeNow = () =>
     playing: state.resume.playing,
     time: state.resume.time + (state.resume.playing ? Math.max(0, Date.now() - state.resume.at) / 1000 : 0),
   };
+
+// --- When a newly loaded film is another showing ---
+// The same film from another mirror differs by seconds, or by 4.1% at the faster European frame rate.
+const otherLength = (a, b) => !!a && !!b && Math.abs(a - b) > Math.max(90, a * 0.05);
+const endingFrom = (duration) => duration - Math.max(180, duration * 0.05);
+const ending = () => !!state.last?.duration && !!state.resume && resumeNow().time >= endingFrom(state.last.duration);
+
+// Called for the film's frame as a player in it asks where to be. Answers true when the couple has moved on to
+// something new: the last film was over or nearly so, or this one is clearly another length.
+function newShowing({ load, duration }) {
+  const previous = state.last;
+  if (previous?.load === load) return false;
+  const known = previous?.duration ?? state.resume?.duration;
+  const moved = !state.behind // the partner already moved on: just follow
+    && Date.now() - state.switched > 60000 // our own language or mirror switch keeps the film
+    && (otherLength(known, duration) || ending());
+  if (moved) state.declared = { at: Date.now(), from: known ? endingFrom(known) : Infinity };
+  state.last = { load, duration };
+  state.behind = false;
+  save();
+  return moved;
+}
+
+// The partner's player moved on by itself. Ours, if it is still on the old one, neither sends nor follows
+// until it has loaded something new: their positions belong to different films.
+function partnerMovedOn({ length }) {
+  if (state.declared && Date.now() - state.declared.at < 60000) return; // we both did, at about the same time
+  state.behind = ending() || otherLength(state.last?.duration, length);
+  if (!state.behind) state.resume = null;
+  save();
+}
+
+// Just after moving on, the other side's last words about the old film, or its start-up "play", change nothing.
+function outdated({ action, time }) {
+  const since = state.declared ? Date.now() - state.declared.at : Infinity;
+  if (since < 30000 && time >= state.declared.from) return true;
+  return since < 20000 && action === "play" && time < 15 && !!state.resume && resumeNow().time > time + 1.5;
+}
 
 // --- Finding a film on 1hd for the page ---
 async function resolveLink(title, mediaType) {
@@ -271,18 +323,37 @@ function fromPage(message, tabId) {
   const forward = (options) => toFrames(tabId, { ...message, type: "player:" + message.type }, options);
   if (message.type === "source") return forgetPlayer();
   if (message.type === "film") {
-    // What the server kept, unless something newer has passed through here since.
-    if (!state.resume || message.at > state.resume.at) {
-      state.resume = { time: message.time, playing: message.status === "playing", at: message.at };
-      save();
+    if (message.server && !state.mirrorSet) state.mirror = message.server;
+    // What the server kept wins over anything here from before its last reset, or from while offline.
+    if (state.resume && (message.reconcile || state.resume.at < message.reset)) state.resume = null;
+    if (message.status && (!state.resume || message.at > state.resume.at)) {
+      state.resume = { time: message.time, playing: message.status === "playing", at: message.at, duration: message.length };
     }
-    return;
+    save();
+    if (!message.reconcile || !state.resume || state.behind || settings.videoSyncEnabled === false) return;
+    return chooseFrames().then(() => {
+      if (state.playback !== null) toFrames(tabId, { type: "player:resume", ...resumeNow() }, { frameId: state.playback });
+    });
+  }
+  if (message.type === "click" && message.category !== "episodes") state.switched = Date.now();
+  if (message.type === "server") {
+    state.switched = Date.now();
+    state.mirror = null; // picked live, just now
+    state.mirrorSet = true;
+    save();
   }
   if (message.type === "click") return forward({ frameId: message.frame });
   if (message.type === "video" && settings.videoSyncEnabled === false) return;
-  if (message.type === "video") remember(message);
-  // Playback goes to the film's frame alone; language and server buttons may be anywhere.
-  if (message.type === "countdown" || (message.type === "video" && message.action !== "switch_language")) {
+  if (message.type === "video" && message.episode === "auto") return partnerMovedOn(message);
+  if (message.type === "video") {
+    const playback = !message.action.startsWith("switch_");
+    if (playback && outdated(message)) return;
+    remember(message);
+    if (playback && state.behind) return;
+  }
+  // Playback goes to the film's frame alone; language, episode and server buttons may be anywhere.
+  const playback = message.type === "video" && !message.action.startsWith("switch_");
+  if (playback || ["countdown", "toggle", "pause"].includes(message.type)) {
     return chooseFrames().then(() => {
       const frameId = state.playback ?? largest("unloaded");
       if (frameId !== null) forward({ frameId });
@@ -297,19 +368,45 @@ async function fromPlayer(message, tabId, frameId) {
     if (!inControl(tabId)) return { wait: true };
     state.media[frameId] = { kind: "film", area: message.area };
     await chooseFrames();
-    return frameId === state.playback ? { resume: resumeNow() } : { wait: true };
+    if (frameId !== state.playback) return { wait: true };
+    if (!newShowing(message) || settings.videoSyncEnabled === false) return { resume: resumeNow() };
+    const { duration: length, playing } = message;
+    state.resume = { time: 0, playing, at: Date.now(), duration: length };
+    save();
+    toTop(tabId, { type: "video", action: "switch_episode", episode: "auto", time: 0, length, playing });
+    return { fresh: true };
   }
   if (!inControl(tabId)) return;
+  if (message.type === "switching") {
+    state.switched = Date.now();
+    return save();
+  }
   if (message.type === "media") {
     if (message.kind) state.media[frameId] = { kind: message.kind, area: message.area };
     else delete state.media[frameId];
     await chooseFrames();
   } else if (message.type === "video" && settings.videoSyncEnabled !== false) {
-    if (message.action !== "switch_language" && frameId !== state.playback) return;
+    if (!message.action.startsWith("switch_")) {
+      if (frameId !== state.playback || state.behind) return;
+      // The provider starting the new one by itself is not news: the partner's may not have moved on yet.
+      if (message.auto && message.action === "play" && message.time < 15 && Date.now() - state.declared?.at < 15000) {
+        return remember(message);
+      }
+    }
     remember(message);
-    toTop(tabId, { type: "video", action: message.action, time: message.time, language: message.language });
+    const { action, time, language, episode, length } = message;
+    toTop(tabId, { type: "video", action, time, language, episode, length });
   } else if (message.type === "controls") {
     await chooseFrames();
+    const saved = state.mirror?.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const server = saved && message.controls.servers.find((s) => s.label.toLowerCase().replace(/[^a-z0-9]/g, "").includes(saved));
+    if (server) {
+      state.switched = Date.now();
+      if (!server.active) toFrames(tabId, { type: "player:server", server: state.mirror }, { frameId });
+      state.mirror = null;
+      state.mirrorSet = true;
+      save();
+    }
     // Several nested frames may report; show the one with the most controls.
     const count = Object.values(message.controls).reduce((sum, list) => sum + list.length, 0);
     if (frameId !== state.controlsFrame && count <= state.controlsCount) return;
