@@ -47,16 +47,17 @@ function findMainPlayer() {
     return r.width * r.height;
   };
   const videos = [...document.querySelectorAll("video")].filter((v) => couldBeFilm(v) && area(v) >= 10000);
-  const films = videos.filter((v) => v.duration >= MIN_FILM_SECONDS);
-  if (films.length) return films.sort((a, b) => area(b) - area(a))[0];
-
   const frames = [...document.querySelectorAll("iframe")].filter((el) => el.src && !isNonPlayerIframe(el.src));
   const boxes = [...document.querySelectorAll(
     ".artplayer-app, .plyr, .jwplayer, .video-js, .player-container, #player, .watching-player, #player-holder"
   )].filter((box) => [...box.querySelectorAll("video")].every(couldBeFilm));
-  const candidates = [...videos, ...frames, ...boxes].filter((el) => area(el) >= 10000).sort((a, b) => area(b) - area(a));
+  const bySize = (list) => list.filter((el) => area(el) >= 10000).sort((a, b) => area(b) - area(a));
+  const candidates = bySize([...videos, ...frames, ...boxes]);
   const best = candidates[0];
   if (!best) return null;
+  // The film itself, unless something clearly larger is competing with it.
+  const film = bySize(videos.filter((v) => v.duration >= MIN_FILM_SECONDS))[0];
+  if (film && (best.contains(film) || area(film) * 2 > area(best))) return film;
   const rival = candidates.find((el) => !best.contains(el) && !el.contains(best));
   return rival && area(rival) * 2 > area(best) ? null : best;
 }
@@ -394,16 +395,6 @@ function postControlsToParent() {
 // What we have just done for the partner, so that the resulting events are not sent back.
 const expected = { play: 0, pause: 0, seek: null };
 
-// A server or language button reloads the player, whose own restart is not a person pressing play.
-let switchingUntil = 0;
-const clickSwitch = (el) => {
-  switchingUntil = Date.now() + 5000;
-  el.click();
-};
-document.addEventListener("emptied", () => {
-  if (Date.now() < switchingUntil) expected.play = Date.now() + 10000;
-}, true);
-
 function visibleArea(video) {
   const r = video.getBoundingClientRect();
   const width = Math.min(r.right, innerWidth) - Math.max(r.left, 0);
@@ -438,10 +429,37 @@ function report() {
   const best = filmVideo();
   if (best || reported) send({ type: "media", kind: best?.kind ?? null, area: Math.round(best?.area ?? 0) });
   reported = !!best;
+  if (best?.kind === "film" && !joined.has(best.video)) join(best.video);
 }
 
-// A play pressed before the video knew its length, to be passed on once it turns out to be the film.
-let pendingPlay = null;
+// A film that has just loaded starts from where the couple is, and says nothing until it has.
+const joined = new WeakSet();
+const joining = new WeakSet();
+const settling = new WeakMap(); // the provider's own start-up moves are still being undone until then
+const blocked = new WeakSet(); // the browser would not start these for us
+const pressedAt = new WeakMap(); // when a person last started this video
+
+function join(video) {
+  if (!enabled || !videoSync || joining.has(video)) return;
+  joining.add(video);
+  send({ type: "join", area: Math.round(visibleArea(video)) }, (reply) => {
+    joining.delete(video);
+    if (!enabled || !reply || reply.wait) return;
+    joined.add(video);
+    const to = reply.resume;
+    const pressed = video.paused ? undefined : pressedAt.get(video);
+    if (!to) {
+      // A new showing starts as it likes, and that is noted as where the couple is. A looping video is no film.
+      if (!video.paused && !video.loop) send({ type: "video", action: "play", time: video.currentTime });
+      return;
+    }
+    if (!settling.has(video)) settling.set(video, Date.now() + 8000);
+    if (Math.abs(video.currentTime - to.time) > 1.5) seekTo(video, to.time);
+    if (to.playing) playForPartner(video);
+    else if (Date.now() - pressed < 8000) send({ type: "video", action: "play", time: to.time });
+    else pauseForPartner(video);
+  });
+}
 
 function seekTo(video, time) {
   expected.seek = { time, until: Date.now() + 15000 };
@@ -452,7 +470,17 @@ function playForPartner(video) {
   expected.pause = 0;
   if (!video.paused) return;
   expected.play = Date.now() + 8000;
-  video.play().catch(() => (expected.play = 0));
+  video.play().catch(() => {
+    expected.play = 0;
+    blocked.add(video);
+  });
+}
+
+function pauseForPartner(video) {
+  expected.play = 0;
+  if (video.paused) return;
+  expected.pause = Date.now() + 8000;
+  video.pause();
 }
 
 function applyPartnerEvent({ action, time, language }) {
@@ -460,6 +488,8 @@ function applyPartnerEvent({ action, time, language }) {
   if (action === "switch_language") return switchLanguageOnPage(language);
   const video = filmVideo()?.video;
   if (!video) return;
+  joined.add(video); // what the partner does now is newer than anything stored
+  settling.delete(video);
   const drift = Math.abs(video.currentTime - time);
   if (action === "seek") {
     if (drift > 0.5) seekTo(video, time);
@@ -467,12 +497,7 @@ function applyPartnerEvent({ action, time, language }) {
   }
   if (drift > 1.5) seekTo(video, time);
   if (action === "play") playForPartner(video);
-  else {
-    expected.play = 0;
-    if (video.paused) return;
-    expected.pause = Date.now() + 8000;
-    video.pause();
-  }
+  else pauseForPartner(video);
 }
 
 for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", "seek"]]) {
@@ -490,11 +515,15 @@ for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", 
       expected[action] = 0;
       return;
     }
+    if (action === "play" && navigator.userActivation.isActive) pressedAt.set(video, Date.now());
     // The person did the opposite: whatever was still awaited no longer applies.
     if (action !== "seek") expected[action === "play" ? "pause" : "play"] = 0;
     const best = filmVideo();
-    if (action === "play") pendingPlay = video.duration >= MIN_FILM_SECONDS ? null : video;
     if (best?.video !== video || best.kind !== "film") return;
+    // Pressing play on a film the browser held back catches up with the couple first.
+    if (action === "play" && blocked.delete(video)) joined.delete(video);
+    // Not yet placed, or the provider moving itself just after loading: place it instead of telling the partner.
+    if (!joined.has(video) || (Date.now() < settling.get(video) && !navigator.userActivation.isActive)) return join(video);
     send({ type: "video", action, time: video.currentTime });
   }, true);
 }
@@ -502,11 +531,11 @@ for (const [event, action] of [["play", "play"], ["pause", "pause"], ["seeked", 
 for (const event of ["loadedmetadata", "durationchange", "emptied"]) {
   document.addEventListener(event, ({ target: video }) => {
     if (!enabled || video.tagName !== "VIDEO") return;
+    if (event === "emptied") {
+      joined.delete(video);
+      settling.delete(video);
+    }
     report();
-    const best = filmVideo();
-    if (video !== pendingPlay || video.paused || best?.video !== video || best.kind !== "film") return;
-    pendingPlay = null;
-    if (videoSync) send({ type: "video", action: "play", time: video.currentTime });
   }, true);
 }
 
@@ -519,14 +548,13 @@ function switchLanguageOnPage(targetLang) {
   const item = findSubDub().find(({ label }) => {
     return audioOf(label) === targetLang || label.includes(target);
   });
-  if (item) clickSwitch(item.el);
+  if (item) item.el.click();
 }
 
 function clickControl(category, index) {
   const item = lastDetectedControls[category]?.[index];
   if (!item) return;
-  if (category === "servers" || category === "languages") clickSwitch(item.el);
-  else item.el.click();
+  item.el.click();
 
   const language = audioOf(item.label.toUpperCase());
   if (videoSync && category === "languages" && language) {
@@ -546,7 +574,7 @@ function clickControl(category, index) {
 function switchServer(server) {
   const target = server.toLowerCase().replace(/[^a-z0-9]/g, "");
   const found = findServers().find((s) => s.label.toLowerCase().replace(/[^a-z0-9]/g, "").includes(target));
-  if (found) clickSwitch(found.el);
+  if (found) found.el.click();
 }
 
 function setAspect(mode) {
@@ -638,10 +666,16 @@ function checkForTrailers() {
   // The block itself can hide those words, so what it hid is still read.
   const hiddenWords = [...trailerHidden.keys()].some((el) => el.isConnected && words.test(el.textContent));
   if (!hiddenWords && !words.test(document.body.innerText || "")) return clearTrailerBlock();
+  // There must be a short video to blame, and no frame that may yet turn out to be the film.
+  const frameMayBeFilm = [...document.querySelectorAll("iframe")].some(
+    (f) => !isNonPlayerIframe(f.src) && f.offsetWidth * f.offsetHeight >= 10000
+  );
+  if (frameMayBeFilm || !document.querySelector("video")) return clearTrailerBlock();
 
   document
     .querySelectorAll("video, #player, .player-container, #player-holder, .watching-player, #iframe-embed")
     .forEach((el) => {
+      if (el.querySelector("iframe")) return;
       if (!trailerHidden.has(el)) trailerHidden.set(el, el.style.cssText);
       el.pause?.();
       el.style.display = "none";

@@ -19,9 +19,14 @@
       case "source":
         return { type: d.type };
       case "video":
-        if (!ACTIONS.includes(d.action) || !Number.isFinite(d.time ?? 0)) return null;
+        // Playback needs a real time; a missing one would send the film back to the start.
+        if (!ACTIONS.includes(d.action) || (d.action !== "switch_language" && !Number.isFinite(d.time))) return null;
         if (d.action === "switch_language" && !text(d.language, 20)) return null;
         return { type: "video", action: d.action, time: d.time ?? 0, language: d.language };
+      case "film":
+        return ["playing", "paused"].includes(d.status) && Number.isFinite(d.time) && Number.isFinite(d.at)
+          ? { type: "film", status: d.status, time: d.time, at: d.at }
+          : null;
       case "server":
         return text(d.server, 40) ? { type: "server", server: d.server } : null;
       case "resolve":

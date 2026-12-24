@@ -7,7 +7,8 @@ const RULE_BASE = incognito ? 10 : 0; // session rule ids must not collide acros
 
 // tabs: Cinema tabs { [tabId]: { connected, seen } }; controller: the one tab that syncs.
 // media: what each frame of the controller tab could play; playback: the one frame that does sync.
-let state = { tabs: {}, controller: null, controlsFrame: null, controlsCount: 0, media: {}, playback: null };
+// resume: where the couple is in the film, for a player that has just loaded.
+let state = { tabs: {}, controller: null, controlsFrame: null, controlsCount: 0, media: {}, playback: null, resume: null };
 const settings = { extensionEnabled: true, videoSyncEnabled: true };
 
 const ready = Promise.all([
@@ -142,6 +143,7 @@ async function chooseFrames() {
 function forgetPlayer() {
   state.media = {};
   state.playback = null;
+  state.resume = null;
   resetControls();
 }
 
@@ -210,6 +212,20 @@ chrome.windows.onFocusChanged.addListener(async (windowId) => {
 });
 chrome.tabs.onRemoved.addListener((tabId) => ready.then(() => removeTab(tabId)));
 
+// --- Where the couple is ---
+function remember({ action, time }) {
+  if (action === "switch_language" || !Number.isFinite(time)) return;
+  const playing = action === "seek" ? !!state.resume?.playing : action === "play";
+  state.resume = { time, playing, at: Date.now() };
+  save();
+}
+
+const resumeNow = () =>
+  state.resume && {
+    playing: state.resume.playing,
+    time: state.resume.time + (state.resume.playing ? Math.max(0, Date.now() - state.resume.at) / 1000 : 0),
+  };
+
 // --- Finding a film on 1hd for the page ---
 async function resolveLink(title, mediaType) {
   const res = await fetch(`https://1hd.art/search?keyword=${encodeURIComponent(title)}`);
@@ -254,8 +270,17 @@ function fromPage(message, tabId) {
   if (!inControl(tabId)) return;
   const forward = (options) => toFrames(tabId, { ...message, type: "player:" + message.type }, options);
   if (message.type === "source") return forgetPlayer();
+  if (message.type === "film") {
+    // What the server kept, unless something newer has passed through here since.
+    if (!state.resume || message.at > state.resume.at) {
+      state.resume = { time: message.time, playing: message.status === "playing", at: message.at };
+      save();
+    }
+    return;
+  }
   if (message.type === "click") return forward({ frameId: message.frame });
   if (message.type === "video" && settings.videoSyncEnabled === false) return;
+  if (message.type === "video") remember(message);
   // Playback goes to the film's frame alone; language and server buttons may be anywhere.
   if (message.type === "countdown" || (message.type === "video" && message.action !== "switch_language")) {
     return chooseFrames().then(() => {
@@ -268,6 +293,12 @@ function fromPage(message, tabId) {
 
 async function fromPlayer(message, tabId, frameId) {
   if (message.type === "player-ready") return { ...playerConfig(tabId), ...(!state.tabs[tabId] && { enabled: false }) };
+  if (message.type === "join") {
+    if (!inControl(tabId)) return { wait: true };
+    state.media[frameId] = { kind: "film", area: message.area };
+    await chooseFrames();
+    return frameId === state.playback ? { resume: resumeNow() } : { wait: true };
+  }
   if (!inControl(tabId)) return;
   if (message.type === "media") {
     if (message.kind) state.media[frameId] = { kind: message.kind, area: message.area };
@@ -275,6 +306,7 @@ async function fromPlayer(message, tabId, frameId) {
     await chooseFrames();
   } else if (message.type === "video" && settings.videoSyncEnabled !== false) {
     if (message.action !== "switch_language" && frameId !== state.playback) return;
+    remember(message);
     toTop(tabId, { type: "video", action: message.action, time: message.time, language: message.language });
   } else if (message.type === "controls") {
     await chooseFrames();
