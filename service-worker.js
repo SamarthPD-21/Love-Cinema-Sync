@@ -489,9 +489,9 @@ async function fromPlayer(message, tabId, frameId) {
       }
     }
     const { action, time, language, episode, length } = message;
-    if (action === "switch_episode" && state.restore && sameEpisode(episode, state.restore.label)) {
-      // Found by hand, on another page of the list: that is where the couple already is.
-      state.restore.switching = true;
+    if (action === "switch_episode" && NUMBERED.test(episode) && sameEpisode(episode, state.restore?.label ?? state.chosen)) {
+      // Found by hand, on another page of the list or after waiting for it: the couple is already there.
+      if (state.restore) state.restore.switching = true;
       invalidateLoad();
       return save();
     }
