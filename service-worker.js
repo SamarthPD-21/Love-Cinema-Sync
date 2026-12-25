@@ -370,6 +370,7 @@ function fromPage(message, tabId) {
     if (!sameEpisode(state.restore?.label, message.episode)) state.restore = null;
     if (NUMBERED.test(message.episode) && (!state.receivedFilm || (message.reconcile && !sameEpisode(state.chosen, message.episode))) && settings.videoSyncEnabled !== false) {
       state.restore ??= { label: message.episode, expires: Date.now() + 45000 };
+      state.chosen = message.episode;
       if (state.last) toFrames(tabId, { type: "player:invalidate", load: state.last.load });
       toFrames(tabId, { type: "player:rescan" });
     }
